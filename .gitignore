@@ -1,0 +1,33 @@
+# Secrets and local environment files
+.env
+*.env
+.env.*
+local.env
+
+# Python and virtualenv artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Runtime checkpoints, logs, traces, and local runs
+.checkpoints/
+runs/
+*.log
+*.jsonl
+*.tmp
+
+# Competition / private data (never commit)
+competition_data/
+data/private/
+data/raw/
+tasks/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
