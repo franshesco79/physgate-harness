@@ -139,6 +139,13 @@ def test_http_400_unsupported_param_dropped():
     assert "reasoning_effort" not in fake_comp.calls[1]
 
 
+def test_resolve_endpoint_normalizes_duplicate_v1():
+    cfg = resolve_endpoint(env={"MODEL_BASE_URL": "https://proxy.example/v1/v1/", "MODEL_API_KEY": "k", "MODEL_NAME": "m"})
+    assert cfg.base_url == "https://proxy.example/v1"
+    cfg_openrouter = resolve_endpoint(env={"MODEL_BASE_URL": "https://openrouter.ai/api/v1/", "MODEL_API_KEY": "k", "MODEL_NAME": "m"})
+    assert cfg_openrouter.base_url == "https://openrouter.ai/api/v1"
+
+
 def test_mock_mode_deterministic_and_usage_callback():
     recorded = []
     adapter = ProxySafeAdapter(mock=True)

@@ -53,6 +53,14 @@ class AdapterTelemetry:
     retries: int = 0
 
 
+def _normalize_base_url(url: str) -> str:
+    """Strip trailing slashes and collapse accidental duplicate /v1/v1 suffixes."""
+    cleaned = url.strip().rstrip("/")
+    while cleaned.endswith("/v1/v1"):
+        cleaned = cleaned[:-3]
+    return cleaned
+
+
 def resolve_endpoint(env: dict[str, str] | None = None, mock: bool = False) -> EndpointConfig:
     """Resolve model endpoint preferring official PLE proxy environment variables."""
     src = os.environ if env is None else env
@@ -75,7 +83,7 @@ def resolve_endpoint(env: dict[str, str] | None = None, mock: bool = False) -> E
         url = src.get(url_var, "").strip()
         if url:
             key = next((src.get(k, "").strip() for k in key_vars if src.get(k, "").strip()), "")
-            return EndpointConfig(provider, url.rstrip("/"), key, model, url_var, native)
+            return EndpointConfig(provider, _normalize_base_url(url), key, model, url_var, native)
     return EndpointConfig("openai", "", "", model, "missing", native)
 
 
