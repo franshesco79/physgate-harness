@@ -1,49 +1,32 @@
-# plan-verify: planner, worker, and verifier on Claude Opus 5.5
+# PhysGate Harness for Physical-Engineering’s Last Exam (PLE)
 
-Builds on [`minimal`](../minimal/) by running the same agent loop across three
-distinct roles (planner, worker, and verifier) in separate conversations using
-`google-cloud/claude-opus-5-5`. Run `diff -u ../minimal/serve.py serve.py` to
-see the exact changes from `minimal`.
+**PhysGate** is a contract-planned, deterministically verified, blind-audited harness for the [Google PLE benchmark](https://github.com/google-research/ple), built on top of `taskbridge.py` (serve protocol v1) and licensed under Apache-2.0.
 
-## How it works
+## Architecture
 
-`agent()` wraps `minimal`'s tool-calling loop (including backoff retries and
-context-overflow trimming) as a reusable function that takes a message history,
-a tool list, and a step deadline. `solve()` calls it across three stages:
+1. **Contract Planner (`spec.json`)**: Extracts expected deliverable paths/formats, unit system (SI/Imperial), cited standards, `hard_constraints` (binary feasibility gate `G` in `s = 0.4p + 0.6GO'`), `required_headers`, and `expected_numeric_keys`.
+2. **Builder**: Runs `bash` (1..600 s timeout), `read_file`, `write_file`, `edit_file`, and cached MCP tools (`mcp_list` / `mcp_call`) inside the isolated task container.
+3. **Zero-LLM Verifier (`verifier.py` + `domain_tools.py`)**: Checks deliverable existence/size (skipping directory specs), empty/truncated files, placeholders (`TODO`, `TBD`, `PLACEHOLDER`, `[DATO`), Python AST syntax, strict finite JSON/CSV, pure-Python IFC STEP headers/end markers, PDF validity, XLSX formula errors, recursive **`submission.zip`** CRC + inner file checks, SI/Imperial mixing, and numeric cross-consistency.
+4. **Blind Auditor**: Evaluates only the task statement, `spec.json`, `VerifyReport`, and clean text excerpts / binary metadata summaries (never the Builder's reasoning), emitting `PASS`/`FAIL` + evidence for every `hard_constraint`.
+5. **Targeted Patch & Rollback (`checkpoint.py`)**: Up to `max_repairs=2` targeted fix rounds prioritizing failed hard constraints; symlink-free snapshots under `/tmp/physgate/<task_id>/checkpoints/` (`keep_last=2` + `best_step`, skipping unchanged files `>= 1 MiB`), automatic rollback on score regression, and a dynamic budget/timeout circuit breaker that always emits a valid `done` frame.
 
-1. The planner (`bash`, `read_file`) explores the project files and writes a
-   structured plan covering each required deliverable, its path and format, the
-   engineering method, and how to verify the result.
-2. The worker (`bash`, `read_file`, `write_file`) takes the task instruction and the planner's plan, produces the deliverables, and writes the summary used as `final_message`.
-3. The verifier (`bash`, `read_file`) starts a fresh conversation containing
-   only the task instruction, the plan, and the worker's summary (without the
-   worker's intermediate reasoning). It inspects the generated deliverables and
-   replies either `PASS` or a numbered list of issues. Any issues are fed back
-   into the worker's conversation for a fix round (up to two verify-and-fix
-   rounds total).
+## Proxy-Safe Adapter (`physgate/adapter.py`)
 
-### Time budget allocation
+- Resolves official injected proxy variables first (`MODEL_BASE_URL` / `OPENAI_BASE_URL`, native Anthropic/Gemini URLs, local `LLM_*` fallbacks) and prevents duplicate `/v1/v1` suffixes.
+- Strips provider-hosted/web-search tools, handles `HTTP 400` (`max_completion_tokens` ↔ `max_tokens` swap, incompatible param stripping, persistent `tool_choice="auto"`, context compaction preserving the initial prompt and `state.json`), and performs one format-repair retry on empty or truncated JSON tool calls.
+- Supports `REASONING_EFFORT`, `MAX_OUTPUT_TOKENS`, `PHYSGATE_MODE` (`baseline`, `spec_state`, `verifier`, `full`, `exp_strict_loop`, `exp_multi_draft`), `PHYSGATE_MAX_TURNS`, `PHYSGATE_BUDGET_SEC`, `PHYSGATE_MAX_CALLS`, `PHYSGATE_MAX_TOKENS`, and `PHYSGATE_TMP_ROOT`.
 
-| Step | Wraps up when |
+## Files
+
+| Path | Purpose |
 |---|---|
-| Planner | 10% of total task time is used (`PLAN_SHARE`) |
-| Worker | 25% of total task time remains (`CHECK_SHARE`) |
-| Verifier | 12.5% of total task time remains |
-| Fix round | 4 minutes remain (`WRAP_UP_SEC`) |
+| `submission.yaml` | Entry metadata (`physgate-harness`), `model_api`, `install`, `serve`, non-secret env |
+| `serve.py` | WebSocket entrypoint speaking PLE protocol v1 via `taskbridge.py` |
+| `taskbridge.py` | Official serve protocol client/server and Streamable HTTP MCP client |
+| `physgate/` | `schemas.py`, `adapter.py`, `checkpoint.py`, `domain_tools.py`, `verifier.py`, `tools_bridge.py`, `orchestrator.py` |
+| `tests/` | Synthetic unit & WebSocket smoke tests (`pytest -q tests`) |
+| `requirements.txt` | Minimal pinned CPU-only dependencies (`openai`, `websockets`, `pydantic`, `numpy`) |
 
-A verification or fix step only starts if at least 2 minutes remain before its
-wrap-up deadline (`MIN_STEP_SEC`); otherwise it is skipped so the harness
-doesn't start a toolless turn. Each step's final wrap-up call gets up to 4
-minutes (`WRAP_UP_SEC`). Like `minimal`, this starter does not call task MCP
-servers, so `kit check` prints a warning at the `mcp` stage.
+## License
 
-| File | Purpose |
-|---|---|
-| `serve.py` | Multi-role loop, time budgeting, and role prompts |
-| `taskbridge.py` | Serve protocol implementation (shared across Python samples) |
-| `requirements.txt` | Pinned `openai` and `websockets` dependencies |
-| `submission.yaml` | Model declaration, build command, and server startup command |
-
-## Customizing
-
-You can switch `model_api` in `submission.yaml` to any model in [`docs/models.md`](../../docs/models.md). The code reads `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL_NAME`, and `MAX_OUTPUT_TOKENS` (default `32000`, configurable under `env:`). Role prompts (`PLANNER`, `WORKER`, `VERIFIER`) and time-share constants live at the top of `serve.py`.
+Apache-2.0. See [LICENSE](LICENSE).

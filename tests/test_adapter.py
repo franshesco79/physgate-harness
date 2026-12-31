@@ -194,6 +194,22 @@ def test_compaction_preserves_initial_task_and_state_json():
     assert "[... compacted" in msgs[2]["content"]
 
 
+def test_http_400_tool_choice_persists_auto():
+    fake_comp = FakeCompletions([
+        FakeAPIError("unsupported parameter: tool_choice value none", 400),
+        _fake_response("ok-tc"),
+    ])
+    client = SimpleNamespace(chat=SimpleNamespace(completions=fake_comp))
+    adapter = ProxySafeAdapter(
+        env={"MODEL_NAME": "gpt-oss-120b", "MODEL_BASE_URL": "http://proxy/v1", "MODEL_API_KEY": "k"},
+        async_client=client,
+    )
+    tools = [{"type": "function", "function": {"name": "bash"}}]
+    out = asyncio.run(adapter.complete([{"role": "user", "content": "hi"}], tools=tools, tool_choice="none"))
+    assert out["message"]["content"] == "ok-tc"
+    assert fake_comp.calls[1]["tool_choice"] == "auto"
+
+
 def test_mock_mode_deterministic_and_usage_callback():
     recorded = []
     adapter = ProxySafeAdapter(mock=True)

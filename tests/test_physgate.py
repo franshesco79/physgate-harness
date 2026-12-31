@@ -418,6 +418,22 @@ def test_max_turns_reached_still_runs_auditor(tmp_path: Path):
     assert rec["circuit_breaker_reason"] == ""
 
 
+def test_run_session_tool_propagates_cancelled():
+    import pytest
+    import taskbridge
+    from physgate.tools_bridge import run_session_tool
+
+    class _CancelSession(FakeSession):
+        async def exec(self, command: str, timeout_sec: int = 120):
+            raise taskbridge.Cancelled("timeout")
+
+    with pytest.raises(taskbridge.Cancelled):
+        asyncio.run(run_session_tool(_CancelSession("t"), {
+            "name": "bash",
+            "arguments": json.dumps({"command": "sleep 999"}),
+        }))
+
+
 def test_websocket_smoke_protocol(tmp_path: Path):
     import taskbridge
 

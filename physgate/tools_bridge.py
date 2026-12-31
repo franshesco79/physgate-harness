@@ -118,6 +118,8 @@ async def run_session_tool(session: Any, fn: dict[str, Any]) -> str:
             return clip_text(json.dumps(await client.call_tool(args["tool"], payload)))
         return f"error: unknown tool '{name}'"
     except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ == "Cancelled":
+            raise
         return f"error: {type(exc).__name__}: {exc}"
 
 

@@ -20,7 +20,6 @@ from physgate.schemas import (
     VerifyReport,
 )
 from physgate.tools_bridge import (
-    clip_text,
     parse_audit_verdict,
     parse_task_spec,
     read_deliverables,

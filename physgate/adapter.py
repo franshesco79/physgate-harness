@@ -205,6 +205,7 @@ class ProxySafeAdapter:
         self._client = async_client
         self._dropped_params: set[str] = set()
         self._use_max_tokens_alias: bool = False
+        self._force_tool_choice_auto: bool = False
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -235,7 +236,8 @@ class ProxySafeAdapter:
         safe_tools = sanitize_tools(tools)
         if safe_tools:
             kw["tools"] = safe_tools
-            kw["tool_choice"] = tool_choice if tool_choice in ("auto", "none") else "auto"
+            tc = "auto" if self._force_tool_choice_auto else (tool_choice if tool_choice in ("auto", "none") else "auto")
+            kw["tool_choice"] = tc
         mlow = self.config.model.lower()
         if reasoning_effort:
             eff = "high" if ("gemini" in mlow and reasoning_effort == "max") else reasoning_effort
@@ -261,8 +263,8 @@ class ProxySafeAdapter:
                 if param in low and param not in self._dropped_params:
                     self._dropped_params.add(param)
                     return True
-            if "tool_choice" in low and "tool_choice" in kw:
-                kw["tool_choice"] = "auto"
+            if "tool_choice" in low and "tool_choice" in kw and not self._force_tool_choice_auto:
+                self._force_tool_choice_auto = True
                 return True
             if "max_completion_tokens" in kw and "max_completion_tokens" not in self._dropped_params:
                 self._dropped_params.add("max_completion_tokens")
