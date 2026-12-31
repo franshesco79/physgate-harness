@@ -10,6 +10,7 @@ from typing import Any
 
 from physgate.adapter import ProxySafeAdapter
 from physgate.checkpoint import CheckpointManager
+from physgate.domain_tools import summarize_deliverable_for_audit
 from physgate.schemas import (
     AuditVerdict,
     PhysGateMode,
@@ -56,11 +57,12 @@ AUDITOR_SYS = (
 class PhysGateConfig:
     mode: PhysGateMode = "full"
     max_repairs: int = 2
-    max_agent_turns: int = 18
+    max_agent_turns: int = 80
     budget_sec: float = 19_800.0  # 5h30 default safety margin under 6h cap
     wrap_up_margin_sec: float = 240.0
     max_calls: int = 120
     max_tokens: int = 2_000_000
+    reasoning_effort: str | None = None
     run_calc_scripts: bool = False
     tmp_root: Path | None = None
     telemetry_jsonl: Path | None = None
@@ -69,12 +71,15 @@ class PhysGateConfig:
     def from_env(cls) -> "PhysGateConfig":
         mode = os.environ.get("PHYSGATE_MODE", "full")
         repairs = int(os.environ.get("PHYSGATE_MAX_REPAIRS", "4" if mode == "exp_strict_loop" else "2"))
+        effort = os.environ.get("REASONING_EFFORT", "").strip() or None
         return cls(
             mode=mode,  # type: ignore[arg-type]
             max_repairs=repairs,
+            max_agent_turns=int(os.environ.get("PHYSGATE_MAX_TURNS", "80")),
             budget_sec=float(os.environ.get("PHYSGATE_BUDGET_SEC", "19800")),
             max_calls=int(os.environ.get("PHYSGATE_MAX_CALLS", "120")),
             max_tokens=int(os.environ.get("PHYSGATE_MAX_TOKENS", "2000000")),
+            reasoning_effort=effort,
             run_calc_scripts=os.environ.get("PHYSGATE_RUN_SCRIPTS", "0") == "1",
         )
 
@@ -124,6 +129,7 @@ class PhysGateOrchestrator:
                 messages,
                 tools=tools,
                 tool_choice="auto" if tools else "none",
+                reasoning_effort=self.config.reasoning_effort,
                 on_usage=session.usage,
             )
             msg = res.get("message") or {}
@@ -149,7 +155,7 @@ class PhysGateOrchestrator:
         self, session: Any, spec: TaskSpec, report: VerifyReport, outputs: dict[str, bytes], t0: float
     ) -> tuple[AuditVerdict, str]:
         excerpts = {
-            p: clip_text(b.decode("utf-8", errors="replace"), 3000) for p, b in list(outputs.items())[:8]
+            p: summarize_deliverable_for_audit(p, b, 3000) for p, b in list(outputs.items())[:8]
         }
         audit_prompt = (
             f"## Task\n{session.instruction}\n\n"
@@ -189,6 +195,9 @@ class PhysGateOrchestrator:
             )
             breaker_reason = breaker_reason or r
             spec = parse_task_spec(task_id, session.instruction, plan_raw)
+        if breaker_reason == "max_turns_reached":
+            failure_tags.append("max_turns_reached")
+            breaker_reason = ""
         ckpt.save_spec(spec)
         ckpt.save_state(state)
         initial_outputs = await read_deliverables(session, spec)
@@ -204,7 +213,10 @@ class PhysGateOrchestrator:
         summary, r = await self._run_loop(
             session, b_msgs, tools=tools_for_session(session), t0=t0, max_turns=self.config.max_agent_turns
         )
-        breaker_reason = breaker_reason or r
+        if r == "max_turns_reached":
+            failure_tags.append("max_turns_reached")
+        elif r:
+            breaker_reason = breaker_reason or r
         state.last_summary = summary
 
         # 3) Verify -> Blind Audit -> Targeted Patch -> Rollback loop
@@ -222,7 +234,10 @@ class PhysGateOrchestrator:
             verdict = AuditVerdict(verdict="PASS" if report.passed else "FAIL", rationale="verifier-only")
             if use_auditor:
                 verdict, ar = await self._blind_audit(session, spec, report, outputs, t0)
-                breaker_reason = breaker_reason or ar
+                if ar == "max_turns_reached":
+                    failure_tags.append("max_turns_reached")
+                elif ar:
+                    breaker_reason = breaker_reason or ar
                 if any(hc.verdict == "FAIL" for hc in verdict.hard_constraint_checks):
                     failure_tags.append("hard_constraint_failed")
                 if verdict.defects:
@@ -257,7 +272,10 @@ class PhysGateOrchestrator:
             p_sum, pr = await self._run_loop(
                 session, patch_msgs, tools=tools_for_session(session), t0=t0, max_turns=self.config.max_agent_turns
             )
-            breaker_reason = breaker_reason or pr
+            if pr == "max_turns_reached":
+                failure_tags.append("max_turns_reached")
+            elif pr:
+                breaker_reason = breaker_reason or pr
             new_outputs = await read_deliverables(session, spec)
             new_report = verify_outputs(spec, new_outputs, run_calc_scripts=self.config.run_calc_scripts)
             prev_best_score, prev_best_step = ckpt.best_score, ckpt.best_step

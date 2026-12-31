@@ -28,9 +28,30 @@ def _fn_tool(name: str, description: str, **params: str) -> dict[str, Any]:
 
 
 BUILDER_TOOLS = [
-    _fn_tool("bash", "Run a bash command in the task container (120 s limit).", command="string"),
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a bash command in the task container (default 120s, max 600s).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout_sec": {"type": "integer", "description": "Optional timeout 1..600s"},
+                },
+                "required": ["command"],
+            },
+        },
+    },
     _fn_tool("read_file", "Read a file inside the task container.", path="string"),
     _fn_tool("write_file", "Create or overwrite a file in the task container.", path="string", content="string"),
+    _fn_tool(
+        "edit_file",
+        "Replace an exact unique substring in an existing text file inside the task container.",
+        path="string",
+        old_text="string",
+        new_text="string",
+    ),
 ]
 READ_ONLY_TOOLS = BUILDER_TOOLS[:2]
 MCP_TOOLS = [
@@ -66,7 +87,9 @@ async def run_session_tool(session: Any, fn: dict[str, Any]) -> str:
         return f"error: invalid arguments ({exc})"
     try:
         if name == "bash":
-            res = await session.exec(args["command"])
+            raw_to = args.get("timeout_sec", 120)
+            to_sec = max(1, min(600, int(raw_to))) if isinstance(raw_to, (int, float)) else 120
+            res = await session.exec(args["command"], timeout_sec=to_sec)
             return clip_text(f"exit code {res['exit_code']}\n{res.get('output', '')}")
         if name == "read_file":
             raw = await session.read_file(args["path"])
@@ -74,24 +97,44 @@ async def run_session_tool(session: Any, fn: dict[str, Any]) -> str:
         if name == "write_file":
             size = await session.write_file(args["path"], args["content"])
             return f"wrote {size} bytes to {args['path']}"
+        if name == "edit_file":
+            raw = await session.read_file(args["path"])
+            text = raw.decode("utf-8", errors="replace")
+            old = args["old_text"]
+            count = text.count(old)
+            if count == 0:
+                return f"error: old_text not found in {args['path']}"
+            if count > 1:
+                return f"error: old_text matched {count} times in {args['path']}; provide more context"
+            updated = text.replace(old, args["new_text"], 1)
+            size = await session.write_file(args["path"], updated)
+            return f"edited {args['path']} ({size} bytes)"
         if name == "mcp_list":
-            import taskbridge  # lazy import for testability
-
-            srv = _find_mcp(session, args.get("server", ""))
-            client = taskbridge.MCPClient(session, srv["url"])
-            await client.initialize()
+            client = await _get_mcp_client(session, args.get("server", ""))
             return clip_text(json.dumps(await client.list_tools()))
         if name == "mcp_call":
-            import taskbridge
-
-            srv = _find_mcp(session, args.get("server", ""))
-            client = taskbridge.MCPClient(session, srv["url"])
-            await client.initialize()
+            client = await _get_mcp_client(session, args.get("server", ""))
             payload = json.loads(args.get("arguments_json") or "{}")
             return clip_text(json.dumps(await client.call_tool(args["tool"], payload)))
         return f"error: unknown tool '{name}'"
     except Exception as exc:  # noqa: BLE001
         return f"error: {type(exc).__name__}: {exc}"
+
+
+async def _get_mcp_client(session: Any, server_name: str) -> Any:
+    import taskbridge  # lazy import for testability
+
+    srv = _find_mcp(session, server_name)
+    url = srv["url"]
+    cache = getattr(session, "_physgate_mcp_cache", None)
+    if cache is None:
+        cache = {}
+        setattr(session, "_physgate_mcp_cache", cache)
+    if url not in cache:
+        client = taskbridge.MCPClient(session, url)
+        await client.initialize()
+        cache[url] = client
+    return cache[url]
 
 
 def _find_mcp(session: Any, server_name: str) -> dict[str, Any]:
@@ -125,7 +168,8 @@ def parse_task_spec(task_id: str, instruction: str, raw_text: str) -> TaskSpec:
             return TaskSpec.model_validate(obj)
         except Exception:  # noqa: BLE001
             pass
-    paths = sorted(set(re.findall(r"(?:/app|/filesystem)/[A-Za-z0-9._/\-]+", instruction)))
+    raw_paths = re.findall(r"(?:/app|/filesystem)/[A-Za-z0-9._/\-]+", instruction)
+    paths = sorted({p.rstrip(".,;:)") for p in raw_paths if p.rstrip(".,;:)")})
     if not paths:
         for fname in re.findall(r"`([A-Za-z0-9._\-]+\.(?:txt|md|py|json|csv|pdf|xlsx|docx|ifc|zip))`", instruction):
             paths.append(f"/app/{fname}")
@@ -157,9 +201,11 @@ def parse_audit_verdict(raw_text: str) -> AuditVerdict:
 
 
 async def read_deliverables(session: Any, spec: TaskSpec) -> dict[str, bytes]:
-    """Read existing declared deliverables (<= 8 MiB each) for deterministic verification & snapshots."""
+    """Read existing declared regular-file deliverables (<= 8 MiB each), skipping directory entries."""
     outputs: dict[str, bytes] = {}
     for d in spec.deliverables:
+        if d.path.endswith("/") or d.fmt.lower() in ("dir", "directory"):
+            continue
         try:
             data = await session.read_file(d.path)
             if isinstance(data, (bytes, bytearray)) and len(data) <= MAX_SNAPSHOT_BYTES:

@@ -116,6 +116,63 @@ def inspect_xlsx_bytes(data: bytes) -> dict[str, Any]:
     return {"valid_xlsx": bool(sheets), "sheets": len(sheets), "formula_errors": errors[:20]}
 
 
+def inspect_zip_bytes(data: bytes, max_extract_bytes: int = 16 * 1024 * 1024) -> dict[str, Any]:
+    """Validate ZIP CRC integrity and return safe bounded member contents for recursive checks."""
+    members: dict[str, bytes] = {}
+    names: list[str] = []
+    skipped: list[str] = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            bad_crc = zf.testzip()
+            if bad_crc is not None:
+                return {"valid_zip": False, "error": f"CRC failed on '{bad_crc}'", "members": {}, "names": [], "skipped": []}
+            total = 0
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                if info.filename.startswith("__MACOSX/") or Path_is_hidden_meta(info.filename):
+                    continue
+                names.append(info.filename)
+                if info.file_size > 2 * 1024 * 1024 or (total + info.file_size) > max_extract_bytes:
+                    skipped.append(info.filename)
+                    continue
+                raw = zf.read(info.filename)
+                total += len(raw)
+                members[info.filename] = raw
+    except zipfile.BadZipFile:
+        return {"valid_zip": False, "error": "invalid zip archive", "members": {}, "names": [], "skipped": []}
+    return {"valid_zip": bool(names), "error": "" if names else "empty zip archive", "members": members, "names": names, "skipped": skipped}
+
+
+def Path_is_hidden_meta(name: str) -> bool:
+    base = name.rsplit("/", 1)[-1]
+    return base in (".DS_Store", "Thumbs.db") or base.startswith("._")
+
+
+BINARY_EXTS = frozenset({".zip", ".xlsx", ".pdf", ".docx", ".pptx", ".png", ".jpg", ".jpeg", ".gif", ".bin"})
+
+
+def summarize_deliverable_for_audit(path: str, data: bytes, max_chars: int = 3000) -> str:
+    """Return clean text excerpt or structured metadata summary for binary deliverables."""
+    ext = ("." + path.rsplit(".", 1)[-1].lower()) if "." in path else ""
+    if ext == ".zip":
+        info = inspect_zip_bytes(data)
+        return f"[ZIP {len(data)} bytes | valid={info['valid_zip']} | error={info['error']!r} | files={info['names'][:25]}]"
+    if ext == ".xlsx":
+        info = inspect_xlsx_bytes(data)
+        return f"[XLSX {len(data)} bytes | valid={info['valid_xlsx']} | sheets={info['sheets']} | errors={info['formula_errors'][:6]}]"
+    if ext == ".pdf":
+        info = inspect_pdf_bytes(data)
+        return f"[PDF {len(data)} bytes | valid={info['valid_pdf']} | pages={info['pages']} | preview={info['text_preview'][:400]!r}]"
+    if ext in BINARY_EXTS:
+        return f"[BINARY {ext or 'file'} {len(data)} bytes]"
+    text = data.decode("utf-8", errors="replace")
+    if len(text) <= max_chars:
+        return text
+    half = max_chars // 2
+    return f"{text[:half]}\n[... {len(text) - max_chars} chars truncated ...]\n{text[-half:]}"
+
+
 def extract_numbers(text: str, limit: int = 80) -> list[float]:
     """Extract finite numeric literals from text for cross-artifact sanity checks."""
     nums: list[float] = []

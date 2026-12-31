@@ -320,6 +320,104 @@ def test_hard_constraints_prioritized_and_tagged(tmp_path: Path):
     assert "hard_constraint_failed" in rec["failure_tags"]
 
 
+def test_zip_verification_catches_corrupt_and_inner_errors():
+    spec = TaskSpec(task_id="zip-t", deliverables=[DeliverableSpec(path="/app/submission.zip", fmt="zip")])
+    bad = verify_outputs(spec, {"/app/submission.zip": b"not a zip"})
+    assert not bad.passed and bad.score <= 0.4 and "invalid_zip" in bad.failure_tags
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("calc.json", '{"val": NaN}')
+        zf.writestr("notes.md", "TODO: finish")
+    inner_bad = verify_outputs(spec, {"/app/submission.zip": buf.getvalue()})
+    assert not inner_bad.passed
+    assert "invalid_json" in inner_bad.failure_tags
+    assert "placeholder_detected" in inner_bad.failure_tags
+
+    good_buf = io.BytesIO()
+    with zipfile.ZipFile(good_buf, "w") as zf:
+        zf.writestr("calc.json", '{"power_kw": 120.0}')
+        zf.writestr("notes.md", "Verified output: 120.0 kW.")
+    good = verify_outputs(spec, {"/app/submission.zip": good_buf.getvalue()})
+    assert good.passed and good.score == 1.0
+
+
+def test_edit_file_tool_and_bash_timeout_clamp():
+    from physgate.tools_bridge import run_session_tool
+
+    seen_timeouts = []
+
+    class _ExecSpySession(FakeSession):
+        async def exec(self, command: str, timeout_sec: int = 120):
+            seen_timeouts.append(timeout_sec)
+            return {"exit_code": 0, "output": "ok", "truncated": False, "timed_out": False}
+
+    sess = _ExecSpySession("t")
+    asyncio.run(sess.write_file("/app/a.py", "x = 1\ny = 2\n"))
+    out = asyncio.run(run_session_tool(sess, {
+        "name": "edit_file",
+        "arguments": json.dumps({"path": "/app/a.py", "old_text": "y = 2", "new_text": "y = 42"}),
+    }))
+    assert "edited /app/a.py" in out and sess.files["/app/a.py"] == b"x = 1\ny = 42\n"
+    miss = asyncio.run(run_session_tool(sess, {
+        "name": "edit_file",
+        "arguments": json.dumps({"path": "/app/a.py", "old_text": "nope", "new_text": "z"}),
+    }))
+    assert "not found" in miss
+    asyncio.run(run_session_tool(sess, {
+        "name": "bash",
+        "arguments": json.dumps({"command": "echo hi", "timeout_sec": 9999}),
+    }))
+    assert seen_timeouts == [600]
+
+
+def test_parse_spec_trailing_punct_and_directory_skip():
+    from physgate.tools_bridge import parse_task_spec, read_deliverables
+
+    spec = parse_task_spec("p", "Write /app/report.md, and check /app/files/.", "")
+    paths = [d.path for d in spec.deliverables]
+    assert "/app/report.md" in paths
+    assert "/app/report.md," not in paths
+    # Directory entry must not trigger missing_deliverable or read_file error
+    spec_dir = TaskSpec(task_id="d", deliverables=[DeliverableSpec(path="/app/files/", fmt="dir")])
+    rep = verify_outputs(spec_dir, {})
+    assert "missing_deliverable" not in rep.failure_tags
+    got = asyncio.run(read_deliverables(FakeSession("t"), spec_dir))
+    assert got == {}
+
+
+def test_summarize_binary_zip_for_blind_audit():
+    from physgate.domain_tools import summarize_deliverable_for_audit
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("result.json", '{"ok": true}')
+    summary = summarize_deliverable_for_audit("/app/submission.zip", buf.getvalue())
+    assert summary.startswith("[ZIP ") and "result.json" in summary and "valid=True" in summary
+
+
+def test_max_turns_reached_still_runs_auditor(tmp_path: Path):
+    audited = []
+
+    def mock_fn(messages, kw):
+        sys_txt = messages[0]["content"].lower()
+        if "contract planner" in sys_txt:
+            return _msg(json.dumps({"task_id": "mt", "deliverables": [{"path": "/app/a.txt", "fmt": "txt", "min_bytes": 1}]}))
+        if "blind independent" in sys_txt:
+            audited.append(True)
+            return _msg(json.dumps({"verdict": "PASS", "defects": []}))
+        return _msg("still working", tool_calls=[_write_call("w", "/app/a.txt", "ok")])
+
+    tel_path = tmp_path / "mt.jsonl"
+    cfg = PhysGateConfig(mode="full", max_agent_turns=1, max_repairs=1, tmp_root=tmp_path, telemetry_jsonl=tel_path)
+    sess = FakeSession("Deliver /app/a.txt", task_id="mt")
+    asyncio.run(PhysGateOrchestrator(ProxySafeAdapter(mock=True, mock_fn=mock_fn), cfg).solve(sess))
+    assert audited, "Blind auditor should still run even if Builder hit max_turns_reached"
+    rec = json.loads(tel_path.read_text(encoding="utf-8").strip())
+    assert "max_turns_reached" in rec["failure_tags"]
+    assert rec["circuit_breaker_reason"] == ""
+
+
 def test_websocket_smoke_protocol(tmp_path: Path):
     import taskbridge
 

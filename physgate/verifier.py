@@ -22,6 +22,7 @@ from physgate.domain_tools import (
     inspect_ifc_bytes,
     inspect_pdf_bytes,
     inspect_xlsx_bytes,
+    inspect_zip_bytes,
 )
 from physgate.schemas import CheckResult, TaskSpec, VerifyReport
 
@@ -103,6 +104,8 @@ def verify_outputs(
 
     expected = spec.deliverables or []
     for d in expected:
+        if d.path.endswith("/") or d.fmt.lower() in ("dir", "directory"):
+            continue
         raw = outputs.get(d.path)
         if raw is None:
             checks.append(CheckResult(
@@ -126,9 +129,29 @@ def verify_outputs(
             failure_tag="" if ok_size else "empty_deliverable",
         ))
 
+    # Expand valid ZIP deliverables (e.g. submission.zip in 12/29 dev tasks) for inner validation.
+    expanded_items: list[tuple[str, bytes]] = []
     for path, raw in sorted(outputs.items()):
-        suffix = Path(path).suffix.lower()
-        name = Path(path).name
+        expanded_items.append((path, raw))
+        if Path(path).suffix.lower() == ".zip" and raw:
+            zinfo = inspect_zip_bytes(raw)
+            checks.append(CheckResult(
+                name=f"zip:{Path(path).name}",
+                passed=zinfo["valid_zip"],
+                severity="critical",
+                score=1.0 if zinfo["valid_zip"] else 0.0,
+                message=zinfo["error"] or f"{len(zinfo['names'])} member(s)",
+                target=path,
+                failure_tag="" if zinfo["valid_zip"] else "invalid_zip",
+            ))
+            for mname, mbytes in sorted(zinfo["members"].items()):
+                expanded_items.append((f"{path}!/{mname}", mbytes))
+
+    for path, raw in expanded_items:
+        suffix = Path(path.split("!/")[-1]).suffix.lower()
+        name = Path(path.split("!/")[-1]).name
+        if suffix == ".zip":
+            continue
         if not raw or not raw.strip():
             checks.append(CheckResult(
                 name=f"non_empty:{name}", passed=False, severity="critical",
