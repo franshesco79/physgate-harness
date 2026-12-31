@@ -244,6 +244,82 @@ def test_checkpoint_no_symlinks_and_rollback(tmp_path: Path):
     assert best_step == 0 and best_score == 0.9 and files["/app/a.txt"] == b"v0"
 
 
+def test_checkpoint_rotation_and_skip_large_unchanged(tmp_path: Path):
+    ckpt = CheckpointManager("rot-test", root_dir=tmp_path, keep_last=2, large_unchanged_bytes=100)
+    big = b"Z" * 200
+    ckpt.register_baseline({"/app/base.bin": big})
+    ckpt.snapshot(0, {"/app/a.txt": b"v0", "/app/base.bin": big}, score=0.95)
+    ckpt.snapshot(1, {"/app/a.txt": b"v1", "/app/base.bin": big}, score=0.50)
+    ckpt.snapshot(2, {"/app/a.txt": b"v2", "/app/base.bin": big}, score=0.60)
+    ckpt.snapshot(3, {"/app/a.txt": b"v3", "/app/base.bin": big}, score=0.70)
+    kept = sorted(p.name for p in ckpt.ckpt_root.iterdir() if p.is_dir())
+    # Must keep best (step_0) + last 2 (step_2, step_3); step_1 pruned!
+    assert kept == ["step_0", "step_2", "step_3"]
+    assert "/app/base.bin" in ckpt.skipped_unchanged
+    meta = json.loads((ckpt.ckpt_root / "step_3" / "manifest.json").read_text(encoding="utf-8"))
+    assert "/app/base.bin" not in meta["files"]
+    assert "/app/base.bin" in meta["skipped_unchanged"]
+
+
+def test_verifier_placeholders_truncation_and_required_headers():
+    spec = TaskSpec(
+        task_id="ph",
+        deliverables=[DeliverableSpec(path="/app/memo.md", min_bytes=5)],
+        required_headers=["Executive Summary", "Conclusion"],
+        expected_numeric_keys=["total_kw"],
+    )
+    rep = verify_outputs(spec, {
+        "/app/memo.md": b"# Draft\nTODO: fill values\n[DATO_REAL_PENDIENTE]\n```python\nx=1\n",
+    })
+    assert not rep.passed
+    assert "placeholder_detected" in rep.failure_tags
+    assert "truncated_file" in rep.failure_tags
+    assert "missing_required_header" in rep.failure_tags
+    assert "missing_expected_key" in rep.failure_tags
+
+
+def test_hard_constraints_prioritized_and_tagged(tmp_path: Path):
+    patch_prompts = []
+
+    def mock_fn(messages, kw):
+        sys_txt = messages[0]["content"].lower()
+        if "contract planner" in sys_txt:
+            return _msg(json.dumps({
+                "task_id": "hc-test",
+                "deliverables": [{"path": "/app/out.md", "fmt": "md", "min_bytes": 4}],
+                "hard_constraints": ["Voltage drop <= 3%"],
+            }))
+        if "blind independent" in sys_txt:
+            return _msg(json.dumps({
+                "verdict": "FAIL",
+                "rationale": "Hard constraint violated",
+                "hard_constraint_checks": [
+                    {"constraint": "Voltage drop <= 3%", "verdict": "FAIL", "evidence": "out.md: 4.2%"}
+                ],
+                "defects": [
+                    {"defect_id": "D2", "severity": "minor", "description": "minor wording"},
+                    {"defect_id": "D1", "severity": "critical", "is_hard_constraint": True, "description": "reduce vdrop <= 3%"},
+                ],
+            }))
+        if "PRIORITY 1" in messages[1]["content"]:
+            patch_prompts.append(messages[1]["content"])
+            if any(m.get("role") == "tool" for m in messages):
+                return _msg("patch done")
+            return _msg("fixed", tool_calls=[_write_call("w2", "/app/out.md", "Voltage drop = 2.4%.")])
+        if any(m.get("role") == "tool" for m in messages):
+            return _msg("init done")
+        return _msg("init", tool_calls=[_write_call("w1", "/app/out.md", "Voltage drop = 4.2%.")])
+
+    tel_path = tmp_path / "hc.jsonl"
+    cfg = PhysGateConfig(mode="full", max_repairs=1, tmp_root=tmp_path, telemetry_jsonl=tel_path)
+    sess = FakeSession("Deliver /app/out.md with vdrop <= 3%", task_id="hc-test")
+    asyncio.run(PhysGateOrchestrator(ProxySafeAdapter(mock=True, mock_fn=mock_fn), cfg).solve(sess))
+    assert patch_prompts and "Voltage drop <= 3%" in patch_prompts[0]
+    assert patch_prompts[0].find("D1") < patch_prompts[0].find("D2")
+    rec = json.loads(tel_path.read_text(encoding="utf-8").strip())
+    assert "hard_constraint_failed" in rec["failure_tags"]
+
+
 def test_websocket_smoke_protocol(tmp_path: Path):
     import taskbridge
 

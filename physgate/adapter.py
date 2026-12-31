@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import os
 import re
 import time
@@ -24,7 +25,7 @@ HOSTED_TOOL_TYPES = frozenset({
     "web_search", "web_search_preview", "file_search", "code_interpreter",
     "computer_use_preview", "mcp", "google_search", "url_context", "code_execution",
 })
-STRIPPABLE_PARAMS = ("reasoning_effort", "temperature", "top_p", "top_k", "max_completion_tokens")
+STRIPPABLE_PARAMS = ("reasoning_effort", "temperature", "top_p", "top_k", "max_completion_tokens", "max_tokens")
 DEFAULT_RETRY_WAITS = (2.0, 5.0, 15.0, 30.0)
 
 
@@ -96,17 +97,42 @@ def sanitize_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] |
     return cleaned or None
 
 
+def _is_protected_message(idx: int, msg: dict[str, Any], total: int) -> bool:
+    """Protect system prompt (0), initial task instruction (1), latest turn, and state.json notes."""
+    if idx in (0, 1) or idx == total - 1:
+        return True
+    txt = str(msg.get("content") or "")
+    return "state.json" in txt or "TaskSpec" in txt
+
+
 def compact_messages(messages: list[dict[str, Any]], keep_chars: int = 800) -> int:
-    """Progressively truncate oldest large tool messages; returns count truncated."""
+    """Progressively truncate oldest large non-protected messages; returns count truncated."""
+    total = len(messages)
     long_idx = [
         i for i, m in enumerate(messages)
-        if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > keep_chars * 2
+        if not _is_protected_message(i, m, total)
+        and m.get("role") == "tool"
+        and isinstance(m.get("content"), str)
+        and len(m["content"]) > keep_chars * 2
     ]
     if not long_idx:
-        # Fallback: trim older non-system, non-latest user messages.
+        # Fallback 1: non-protected user/assistant turns.
         long_idx = [
-            i for i, m in enumerate(messages[:-1])
-            if m.get("role") == "user" and isinstance(m.get("content"), str) and len(m["content"]) > keep_chars * 2
+            i for i, m in enumerate(messages)
+            if not _is_protected_message(i, m, total)
+            and m.get("role") in ("user", "assistant")
+            and isinstance(m.get("content"), str)
+            and len(m["content"]) > keep_chars * 2
+        ]
+    if not long_idx:
+        # Fallback 2: a single huge latest tool output blew context (still protects 0, 1, state.json).
+        long_idx = [
+            i for i, m in enumerate(messages)
+            if i not in (0, 1)
+            and m.get("role") == "tool"
+            and isinstance(m.get("content"), str)
+            and len(m["content"]) > keep_chars * 2
+            and "state.json" not in m["content"]
         ]
     if not long_idx:
         return 0
@@ -117,6 +143,26 @@ def compact_messages(messages: list[dict[str, Any]], keep_chars: int = 800) -> i
             "content": messages[i]["content"][:keep_chars] + "\n[... compacted to fit context ...]",
         }
     return len(cut)
+
+
+def _needs_format_repair(msg: dict[str, Any]) -> str:
+    """Return reason string if assistant message is empty or has truncated/invalid JSON tool args."""
+    tcs = msg.get("tool_calls") or []
+    content = str(msg.get("content") or "").strip()
+    if not content and not tcs:
+        return "empty_response"
+    for call in tcs:
+        fn = call.get("function") or {}
+        raw_args = fn.get("arguments")
+        if not isinstance(raw_args, str):
+            return "invalid_tool_json"
+        try:
+            parsed = json.loads(raw_args or "{}")
+            if not isinstance(parsed, dict):
+                return "invalid_tool_json"
+        except ValueError:
+            return "truncated_tool_json"
+    return ""
 
 
 def mark_claude_cache(messages: list[dict[str, Any]], model: str) -> list[dict[str, Any]]:
@@ -158,6 +204,7 @@ class ProxySafeAdapter:
         self.telemetry = AdapterTelemetry()
         self._client = async_client
         self._dropped_params: set[str] = set()
+        self._use_max_tokens_alias: bool = False
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -181,8 +228,10 @@ class ProxySafeAdapter:
         kw: dict[str, Any] = {
             "model": self.config.model,
             "messages": mark_claude_cache(messages, self.config.model),
-            "max_completion_tokens": self.max_output_tokens,
         }
+        token_key = "max_tokens" if self._use_max_tokens_alias else "max_completion_tokens"
+        if token_key not in self._dropped_params:
+            kw[token_key] = self.max_output_tokens
         safe_tools = sanitize_tools(tools)
         if safe_tools:
             kw["tools"] = safe_tools
@@ -201,17 +250,24 @@ class ProxySafeAdapter:
         if CONTEXT_FULL_RE.search(text):
             return compact_messages(messages) > 0
         if UNSUPPORTED_RE.search(text):
+            low = text.lower()
+            if "max_completion_tokens" in low and not self._use_max_tokens_alias:
+                self._use_max_tokens_alias = True
+                return True
+            if "max_tokens" in low and self._use_max_tokens_alias and "max_tokens" not in self._dropped_params:
+                self._dropped_params.add("max_tokens")
+                return True
             for param in STRIPPABLE_PARAMS:
-                if param in text and param in kw:
+                if param in low and param not in self._dropped_params:
                     self._dropped_params.add(param)
                     return True
-            if "tool_choice" in text and "tool_choice" in kw:
+            if "tool_choice" in low and "tool_choice" in kw:
                 kw["tool_choice"] = "auto"
                 return True
             if "max_completion_tokens" in kw and "max_completion_tokens" not in self._dropped_params:
                 self._dropped_params.add("max_completion_tokens")
                 return True
-        # Last-resort compaction if message history is large.
+        # Last-resort compaction preserving initial task and state.json.
         return compact_messages(messages, keep_chars=600) > 0
 
     def _record_usage(self, usage: dict[str, Any] | None, latency_ms: float) -> None:
@@ -246,7 +302,8 @@ class ProxySafeAdapter:
         """Run one chat completion with web search disabled, 400 recovery, and backoff."""
         work_msgs = copy.deepcopy(messages)
         waits = iter(self.retry_waits)
-        for _ in range(len(self.retry_waits) + 4):
+        format_repaired = False
+        for _ in range(len(self.retry_waits) + 5):
             kw = self._build_kwargs(work_msgs, tools, tool_choice, reasoning_effort)
             t0 = time.monotonic()
             try:
@@ -271,6 +328,18 @@ class ProxySafeAdapter:
                                      int(usage.get("completion_tokens") or 0), c_tok)
                     if asyncio.iscoroutine(maybe):
                         await maybe
+                repair_reason = _needs_format_repair(res.get("message") or {})
+                if repair_reason and not format_repaired:
+                    format_repaired = True
+                    self.telemetry.retries += 1
+                    work_msgs.append({
+                        "role": "user",
+                        "content": (
+                            f"Format issue detected ({repair_reason}). Retry immediately with a non-empty reply "
+                            "and strictly valid, complete JSON object for every tool call argument."
+                        ),
+                    })
+                    continue
                 return res
             except Exception as exc:  # noqa: BLE001
                 status = getattr(exc, "status_code", None)

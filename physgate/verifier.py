@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import math
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,8 @@ from physgate.domain_tools import (
 from physgate.schemas import CheckResult, TaskSpec, VerifyReport
 
 BAD_TOKENS = frozenset({"nan", "inf", "-inf", "+inf", "infinity", "-infinity"})
+PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|PLACEHOLDER|FIXME)\b|\[DATO[A-Z_]*|<YOUR_|<FILL_", re.I)
+TRUNCATION_RE = re.compile(r"\[\.{3}\s*(?:truncated|cut|compacted)|<<\s*EOF\b", re.I)
 
 
 def _parse_json_strict(text: str) -> Any:
@@ -126,6 +129,13 @@ def verify_outputs(
     for path, raw in sorted(outputs.items()):
         suffix = Path(path).suffix.lower()
         name = Path(path).name
+        if not raw or not raw.strip():
+            checks.append(CheckResult(
+                name=f"non_empty:{name}", passed=False, severity="critical",
+                score=0.0, message=f"Empty or whitespace-only deliverable: {path}",
+                target=path, failure_tag="empty_deliverable",
+            ))
+            continue
         if suffix == ".py":
             text = raw.decode("utf-8", errors="replace")
             try:
@@ -206,6 +216,49 @@ def verify_outputs(
 
     combined_text = "\n".join(text_blobs)
     if combined_text:
+        ph_hits = sorted(set(PLACEHOLDER_RE.findall(combined_text)))
+        if ph_hits:
+            checks.append(CheckResult(
+                name="no_placeholders",
+                passed=False,
+                severity="major",
+                score=0.0,
+                message=f"Unfilled placeholders detected: {', '.join(ph_hits[:6])}",
+                failure_tag="placeholder_detected",
+            ))
+        trunc_hits = TRUNCATION_RE.findall(combined_text)
+        unclosed_fence = combined_text.count("```") % 2 == 1
+        if trunc_hits or unclosed_fence:
+            why = "unclosed markdown code fence" if unclosed_fence else f"truncation marker: {trunc_hits[0]}"
+            checks.append(CheckResult(
+                name="no_truncation",
+                passed=False,
+                severity="major",
+                score=0.0,
+                message=f"Possible truncated deliverable ({why})",
+                failure_tag="truncated_file",
+            ))
+        for hdr in spec.required_headers:
+            if hdr and hdr.lower() not in combined_text.lower():
+                checks.append(CheckResult(
+                    name=f"header:{hdr[:24]}",
+                    passed=False,
+                    severity="major",
+                    score=0.0,
+                    message=f"Required header/section missing: {hdr}",
+                    failure_tag="missing_required_header",
+                ))
+        all_lower = (combined_text + "\n" + "\n".join(numeric_facts.keys())).lower()
+        for key in spec.expected_numeric_keys:
+            if key and key.lower() not in all_lower:
+                checks.append(CheckResult(
+                    name=f"key:{key[:24]}",
+                    passed=False,
+                    severity="minor",
+                    score=0.0,
+                    message=f"Expected numeric key missing: {key}",
+                    failure_tag="missing_expected_key",
+                ))
         uinfo = detect_unit_system(combined_text)
         if spec.unit_system in ("SI", "Imperial") and uinfo["system"] == "mixed":
             warnings.append(f"Mixed SI/Imperial units detected: {uinfo['si_tokens'][:5]} vs {uinfo['imperial_tokens'][:5]}")

@@ -44,7 +44,9 @@ class TaskSpec(BaseModel):
     deliverables: list[DeliverableSpec] = Field(default_factory=list)
     unit_system: UnitSystem = "unknown"
     standards_cited: list[str] = Field(default_factory=list)
+    hard_constraints: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
+    required_headers: list[str] = Field(default_factory=list)
     expected_numeric_keys: list[str] = Field(default_factory=list)
     summary: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
@@ -82,13 +84,23 @@ class DefectItem(BaseModel):
     target: str = ""
     description: str
     suggested_fix: str = ""
+    is_hard_constraint: bool = False
     failure_tag: str = "auditor_defect"
+
+
+class HardConstraintCheck(BaseModel):
+    """Evidence-backed PASS/FAIL check for a single hard constraint (binary gate G)."""
+
+    constraint: str
+    verdict: Literal["PASS", "FAIL"]
+    evidence: str = ""
 
 
 class AuditVerdict(BaseModel):
     """Structured output of the blind auditor."""
 
     verdict: VerdictKind
+    hard_constraint_checks: list[HardConstraintCheck] = Field(default_factory=list)
     defects: list[DefectItem] = Field(default_factory=list)
     rationale: str = ""
     raw_text: str = ""

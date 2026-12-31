@@ -146,6 +146,54 @@ def test_resolve_endpoint_normalizes_duplicate_v1():
     assert cfg_openrouter.base_url == "https://openrouter.ai/api/v1"
 
 
+def test_http_400_incompatible_params_and_max_tokens_alias():
+    fake_comp = FakeCompletions([
+        FakeAPIError("unsupported parameter: max_completion_tokens", 400),
+        FakeAPIError("unsupported parameter: top_p", 400),
+        _fake_response("ok-alias"),
+    ])
+    client = SimpleNamespace(chat=SimpleNamespace(completions=fake_comp))
+    adapter = ProxySafeAdapter(
+        env={"MODEL_NAME": "gpt-oss-120b", "MODEL_BASE_URL": "http://proxy/v1", "MODEL_API_KEY": "k"},
+        async_client=client,
+    )
+    out = asyncio.run(adapter.complete([{"role": "user", "content": "hi"}]))
+    assert out["message"]["content"] == "ok-alias"
+    assert "max_tokens" in fake_comp.calls[1] and "max_completion_tokens" not in fake_comp.calls[1]
+    assert adapter.telemetry.errors_400 == 2
+
+
+def test_empty_and_truncated_tool_json_triggers_format_repair():
+    seq = [
+        {"message": {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "1", "type": "function", "function": {"name": "write_file", "arguments": '{"path": "/app/a"'}}
+        ]}, "finish_reason": "length", "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+        {"message": {"role": "assistant", "content": "repaired ok"}, "finish_reason": "stop", "usage": {"prompt_tokens": 15, "completion_tokens": 4}},
+    ]
+    adapter = ProxySafeAdapter(mock=True, mock_fn=lambda m, k: seq.pop(0))
+    out = asyncio.run(adapter.complete([{"role": "user", "content": "do"}]))
+    assert out["message"]["content"] == "repaired ok"
+    assert adapter.telemetry.retries == 1
+
+
+def test_compaction_preserves_initial_task_and_state_json():
+    from physgate.adapter import compact_messages
+
+    msgs = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "INITIAL TASK " + "A" * 2500},
+        {"role": "tool", "tool_call_id": "1", "content": "NOISE " + "B" * 2500},
+        {"role": "user", "content": "state.json snapshot " + "C" * 2500},
+        {"role": "tool", "tool_call_id": "2", "content": "OLD " + "D" * 2500},
+        {"role": "user", "content": "LATEST"},
+    ]
+    cut = compact_messages(msgs, keep_chars=200)
+    assert cut >= 1
+    assert len(msgs[1]["content"]) > 2000  # initial instruction preserved
+    assert len(msgs[3]["content"]) > 2000  # state.json preserved
+    assert "[... compacted" in msgs[2]["content"]
+
+
 def test_mock_mode_deterministic_and_usage_callback():
     recorded = []
     adapter = ProxySafeAdapter(mock=True)

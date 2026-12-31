@@ -13,6 +13,8 @@ from pathlib import Path
 from physgate.schemas import StateRecord, TaskSpec, TaskTelemetry, utc_now_iso
 
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB cap inside the 1 GiB /tmp budget
+DEFAULT_KEEP_LAST = 2
+DEFAULT_LARGE_UNCHANGED_BYTES = 1 * 1024 * 1024  # 1 MiB threshold to skip unchanged large files
 
 
 def _safe_id(value: str) -> str:
@@ -44,16 +46,27 @@ class CheckpointManager:
         task_id: str,
         root_dir: Path | str | None = None,
         max_bytes: int = DEFAULT_MAX_BYTES,
+        keep_last: int = DEFAULT_KEEP_LAST,
+        large_unchanged_bytes: int = DEFAULT_LARGE_UNCHANGED_BYTES,
     ) -> None:
         self.task_id = task_id
         self.root = Path(root_dir) if root_dir is not None else default_tmp_root()
         self.task_dir = self.root / _safe_id(task_id)
         self.ckpt_root = self.task_dir / "checkpoints"
         self.max_bytes = max_bytes
+        self.keep_last = max(1, keep_last)
+        self.large_unchanged_bytes = large_unchanged_bytes
+        self.baseline_hashes: dict[str, str] = {}
+        self.skipped_unchanged: dict[str, str] = {}
         self.best_step: int = -1
         self.best_score: float = -1.0
         self.task_dir.mkdir(parents=True, exist_ok=True)
         self.ckpt_root.mkdir(parents=True, exist_ok=True)
+
+    def register_baseline(self, outputs: dict[str, bytes]) -> None:
+        """Record initial file digests so large unchanged files are skipped in snapshots."""
+        for container_path, data in outputs.items():
+            self.baseline_hashes.setdefault(container_path, hashlib.sha256(data).hexdigest())
 
     @property
     def spec_path(self) -> Path:
@@ -101,13 +114,24 @@ class CheckpointManager:
         return total
 
     def _prune_if_needed(self) -> None:
-        if self._dir_size(self.ckpt_root) <= self.max_bytes:
-            return
         dirs = sorted(
             (p for p in self.ckpt_root.iterdir() if p.is_dir() and p.name.startswith("step_")),
             key=lambda p: int(p.name.split("_", 1)[1]),
         )
+        # Always retain only the `keep_last` most recent steps plus `best_step`.
+        keep_steps = {int(d.name.split("_", 1)[1]) for d in dirs[-self.keep_last :]}
+        if self.best_step >= 0:
+            keep_steps.add(self.best_step)
         for d in dirs:
+            step = int(d.name.split("_", 1)[1])
+            if step not in keep_steps:
+                shutil.rmtree(d, ignore_errors=True)
+        # Enforce hard byte budget on remaining non-best snapshots if needed.
+        if self._dir_size(self.ckpt_root) <= self.max_bytes:
+            return
+        for d in dirs:
+            if not d.exists():
+                continue
             step = int(d.name.split("_", 1)[1])
             if step == self.best_step:
                 continue
@@ -116,17 +140,32 @@ class CheckpointManager:
                 break
 
     def snapshot(self, step: int, outputs: dict[str, bytes], score: float) -> Path:
-        """Persist raw bytes for editable outputs at step_N; update best score tracker."""
+        """Persist raw bytes for changed/small editable outputs at step_N; update best score tracker."""
         step_dir = self.ckpt_root / f"step_{step}"
         if step_dir.exists():
             shutil.rmtree(step_dir)
         step_dir.mkdir(parents=True, exist_ok=True)
         manifest: dict[str, str] = {}
+        skipped: list[str] = []
         for container_path, data in outputs.items():
+            digest = hashlib.sha256(data).hexdigest()
+            if (
+                len(data) >= self.large_unchanged_bytes
+                and self.baseline_hashes.get(container_path) == digest
+            ):
+                skipped.append(container_path)
+                self.skipped_unchanged[container_path] = digest
+                continue
             fname = _rel_storage_name(container_path)
             (step_dir / fname).write_bytes(data)
             manifest[container_path] = fname
-        meta = {"step": step, "score": score, "files": manifest, "created_at": utc_now_iso()}
+        meta = {
+            "step": step,
+            "score": score,
+            "files": manifest,
+            "skipped_unchanged": skipped,
+            "created_at": utc_now_iso(),
+        }
         (step_dir / "manifest.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         if score >= self.best_score:
             self.best_score = score

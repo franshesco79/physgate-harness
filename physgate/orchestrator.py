@@ -30,9 +30,10 @@ from physgate.verifier import verify_outputs
 
 PLANNER_SYS = (
     "You are a contract planner for an engineering task in a Linux container ({workdir}) with no internet. "
-    "Do NOT modify files. Reply with JSON matching TaskSpec: "
-    "{{task_id, discipline, deliverables:[{{path,fmt,required,description,min_bytes}}], "
-    "unit_system, standards_cited, constraints, expected_numeric_keys, summary}}."
+    "Do NOT modify files. Explicitly list `hard_constraints` (safety/feasibility rules that set binary gate G=0 "
+    "in s=0.4p+0.6GO' if ANY fails) and `required_headers`/`expected_numeric_keys`. Reply with JSON matching TaskSpec: "
+    "{{task_id, discipline, deliverables:[{{path,fmt,required,description,min_bytes}}], unit_system, "
+    "standards_cited, hard_constraints, constraints, required_headers, expected_numeric_keys, summary}}."
 )
 BUILDER_SYS = (
     "You are a principal engineer working inside a Linux container ({workdir}) with no internet. "
@@ -41,10 +42,13 @@ BUILDER_SYS = (
 )
 AUDITOR_SYS = (
     "You are a BLIND independent engineering auditor. You see ONLY the task statement, deterministic "
-    "VerifyReport, and actual deliverable excerpts (never the builder's reasoning). Reply with JSON: "
+    "VerifyReport, and actual deliverable excerpts (never the builder's reasoning). Verify EVERY "
+    "hard_constraint with explicit PASS/FAIL verdict and file/value evidence (binary gate G in s=0.4p+0.6GO'). "
+    "Mark any failed hard constraint as severity='critical' and is_hard_constraint=true. Reply with JSON: "
     "{{verdict:'PASS'|'FAIL'|'PARTIAL', rationale:'...', "
+    "hard_constraint_checks:[{{constraint:'...', verdict:'PASS'|'FAIL', evidence:'file:value'}}], "
     "defects:[{{defect_id:'D1', severity:'critical'|'major'|'minor', target:'path', "
-    "description:'...', suggested_fix:'...', failure_tag:'...'}}]}}."
+    "is_hard_constraint:true|false, description:'...', suggested_fix:'...', failure_tag:'...'}}]}}."
 )
 
 
@@ -187,6 +191,9 @@ class PhysGateOrchestrator:
             spec = parse_task_spec(task_id, session.instruction, plan_raw)
         ckpt.save_spec(spec)
         ckpt.save_state(state)
+        initial_outputs = await read_deliverables(session, spec)
+        if initial_outputs:
+            ckpt.register_baseline(initial_outputs)
 
         # 2) Builder (optional exp_multi_draft runs one extra initial draft note)
         contract_ctx = f"\n\n## TaskSpec (spec.json)\n{spec.model_dump_json()}" if use_spec else ""
@@ -216,20 +223,32 @@ class PhysGateOrchestrator:
             if use_auditor:
                 verdict, ar = await self._blind_audit(session, spec, report, outputs, t0)
                 breaker_reason = breaker_reason or ar
+                if any(hc.verdict == "FAIL" for hc in verdict.hard_constraint_checks):
+                    failure_tags.append("hard_constraint_failed")
                 if verdict.defects:
                     failure_tags.extend(d.failure_tag for d in verdict.defects if d.failure_tag)
-            if report.passed and verdict.verdict == "PASS":
+                    if any(d.is_hard_constraint for d in verdict.defects):
+                        failure_tags.append("hard_constraint_failed")
+            hard_failed = any(hc.verdict == "FAIL" for hc in verdict.hard_constraint_checks)
+            if report.passed and verdict.verdict == "PASS" and not hard_failed:
                 break
+            ordered_defects = sorted(
+                verdict.defects,
+                key=lambda d: (0 if d.is_hard_constraint else 1, 0 if d.severity == "critical" else 1 if d.severity == "major" else 2),
+            )
             state.step = repair_idx
             state.repair_count = repair_idx
-            state.active_defects = verdict.defects
+            state.active_defects = ordered_defects
             ckpt.save_state(state)
 
+            failed_hcs = [hc.model_dump() for hc in verdict.hard_constraint_checks if hc.verdict == "FAIL"]
             patch_prompt = (
                 f"## Task\n{session.instruction}\n\n"
+                f"## PRIORITY 1 — Failed Hard Constraints (binary gate G=0)\n{failed_hcs}\n\n"
+                f"## Prioritized Defects\n{[d.model_dump() for d in ordered_defects]}\n\n"
                 f"## Deterministic VerifyReport (score={report.score})\n{report.model_dump_json()}\n\n"
-                f"## Blind Auditor Verdict ({verdict.verdict})\n{verdict.model_dump_json()}\n\n"
-                "Apply ONLY targeted fixes for the reported defects, then summarize."
+                f"## Blind Auditor Verdict ({verdict.verdict})\n{verdict.rationale}\n\n"
+                "Fix ALL failed hard constraints FIRST, then remaining defects. Do not rewrite passing files."
             )
             patch_msgs = [
                 {"role": "system", "content": BUILDER_SYS.format(workdir=session.workdir)},
